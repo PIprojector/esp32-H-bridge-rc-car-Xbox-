@@ -1,0 +1,204 @@
+#include <WiFi.h>
+#include <WebServer.h>
+
+// Motor pins
+#define MOTOR_B_FWD 12
+#define MOTOR_B_BACK 13
+#define MOTOR_A_FWD 14
+#define MOTOR_A_BACK 27
+
+// Wi-Fi credentials
+const char* ssid = "wifi_ssid";          // <-- your Wi-Fi name
+const char* password = "your_password_here";  // <-- put your Wi-Fi password here
+
+// Web server on port 80
+WebServer server(80);
+
+// ---------------- Steering tracking ----------------
+long steeringOffset = 0;
+unsigned long steeringStartTime = 0;
+bool steeringLeft = false;
+bool steeringRight = false;
+
+const int motorSpeed = 255;
+const long MAX_STEERING_MS = 200;
+unsigned long lastSteeringUpdate = 0;
+const int steeringStepDelay = 1;
+const int FINE_SPEED = 100;
+const int CENTER_DEADZONE = 10;
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(MOTOR_B_FWD, OUTPUT);
+  pinMode(MOTOR_B_BACK, OUTPUT);
+  pinMode(MOTOR_A_FWD, OUTPUT);
+  pinMode(MOTOR_A_BACK, OUTPUT);
+
+  stopCar();
+  centerSteering();
+
+  // Connect to Wi-Fi
+  WiFi.begin(ssid, password);
+  Serial.println("Connecting to Wi-Fi...");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nConnected!");
+  Serial.println("IP address: " + WiFi.localIP().toString());
+
+  // Web routes
+  server.on("/", handleRoot);
+
+  server.on("/forward", [](){ goForward(motorSpeed); server.send(200, "text/plain", "forward"); });
+  server.on("/back", [](){ goBack(motorSpeed); server.send(200, "text/plain", "back"); });
+
+  server.on("/left", []() {
+    steeringLeft = true;
+    steeringRight = false;
+    steeringStartTime = millis();
+    server.send(200, "text/plain", "left");
+  });
+
+  server.on("/right", []() {
+    steeringRight = true;
+    steeringLeft = false;
+    steeringStartTime = millis();
+    server.send(200, "text/plain", "right");
+  });
+
+  server.on("/stop", [](){ stopCar(); server.send(200, "text/plain", "stop"); });
+
+  server.on("/center", []() {
+    steeringLeft = false;
+    steeringRight = false;
+    server.send(200, "text/plain", "center");
+  });
+
+  server.on("/fine_left", []() {
+    analogWrite(MOTOR_A_FWD, 0);
+    analogWrite(MOTOR_A_BACK, FINE_SPEED);
+    server.send(200, "text/plain", "fine_left");
+  });
+
+  server.on("/fine_right", []() {
+    analogWrite(MOTOR_A_FWD, FINE_SPEED);
+    analogWrite(MOTOR_A_BACK, 0);
+    server.send(200, "text/plain", "fine_right");
+  });
+
+  server.on("/set_center", []() {
+    centerSteering();
+    steeringOffset = 0;
+    server.send(200, "text/plain", "center_set");
+  });
+
+  server.begin();
+  Serial.println("Web server started");
+}
+
+void loop() {
+  server.handleClient();
+  unsigned long now = millis();
+
+  if (steeringLeft) {
+    analogWrite(MOTOR_A_FWD, 0);
+    analogWrite(MOTOR_A_BACK, motorSpeed);
+    steeringOffset = now - steeringStartTime;
+    if (steeringOffset > MAX_STEERING_MS) steeringOffset = MAX_STEERING_MS;
+  } else if (steeringRight) {
+    analogWrite(MOTOR_A_FWD, motorSpeed);
+    analogWrite(MOTOR_A_BACK, 0);
+    steeringOffset = -(now - steeringStartTime);
+    if (steeringOffset < -MAX_STEERING_MS) steeringOffset = -MAX_STEERING_MS;
+  } else {
+    if (steeringOffset != 0 && now - lastSteeringUpdate > steeringStepDelay) {
+      lastSteeringUpdate = now;
+      if (abs(steeringOffset) > CENTER_DEADZONE) {
+        int correctionSpeed = map(abs(steeringOffset), 0, MAX_STEERING_MS, FINE_SPEED, motorSpeed);
+        correctionSpeed = constrain(correctionSpeed, FINE_SPEED, motorSpeed);
+        if (steeringOffset > 0) {
+          analogWrite(MOTOR_A_FWD, correctionSpeed);
+          analogWrite(MOTOR_A_BACK, 0);
+          steeringOffset -= steeringStepDelay;
+        } else if (steeringOffset < 0) {
+          analogWrite(MOTOR_A_FWD, 0);
+          analogWrite(MOTOR_A_BACK, correctionSpeed);
+          steeringOffset += steeringStepDelay;
+        }
+      } else {
+        centerSteering();
+        steeringOffset = 0;
+      }
+    }
+  }
+}
+
+// ---------------- Motor functions ----------------
+void goForward(int speed) {
+  analogWrite(MOTOR_B_FWD, 0);
+  analogWrite(MOTOR_B_BACK, speed);
+  Serial.println("Command: FORWARD");
+}
+
+void goBack(int speed) {
+  analogWrite(MOTOR_B_FWD, speed);
+  analogWrite(MOTOR_B_BACK, 0);
+  Serial.println("Command: BACK");
+}
+
+void stopCar() {
+  analogWrite(MOTOR_B_FWD, 0);
+  analogWrite(MOTOR_B_BACK, 0);
+  Serial.println("Command: STOP");
+}
+
+void centerSteering() {
+  analogWrite(MOTOR_A_FWD, 0);
+  analogWrite(MOTOR_A_BACK, 0);
+  Serial.println("Command: CENTER");
+}
+
+// ---------------- Web page ----------------
+void handleRoot() {
+  String page = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot Car Control</title>
+<style>
+button { width: 80px; height: 80px; font-size: 16px; margin:5px; }
+</style>
+</head>
+<body>
+<h2>Robot Car Control</h2>
+<button onmousedown="send('forward')" onmouseup="send('stop')">FWD</button><br>
+<button onmousedown="send('left')" onmouseup="send('center')">LEFT</button>
+<button onmousedown="send('stop')" onmouseup="send('stop')">STOP</button>
+<button onmousedown="send('right')" onmouseup="send('center')">RIGHT</button><br>
+<button onmousedown="send('back')" onmouseup="send('stop')">BACK</button><br><br>
+<h3>Fine Steering</h3>
+<button onmousedown="send('fine_left')" onmouseup="send('stop')">Fine LEFT</button>
+<button onmousedown="send('fine_right')" onmouseup="send('stop')">Fine RIGHT</button>
+<button onclick="send('set_center')">Set CENTER</button>
+<script>
+function send(cmd){ fetch('/' + cmd); }
+document.addEventListener('keydown', e=>{
+  if(e.key==="ArrowUp") send('forward');
+  if(e.key==="ArrowDown") send('back');
+  if(e.key==="ArrowLeft") send('left');
+  if(e.key==="ArrowRight") send('right');
+  if(e.code==="Space") send('set_center');
+});
+document.addEventListener('keyup', e=>{
+  if(e.key==="ArrowLeft"||e.key==="ArrowRight") send('center');
+  if(e.key==="ArrowUp"||e.key==="ArrowDown") send('stop');
+});
+</script>
+</body>
+</html>
+)rawliteral";
+  server.send(200, "text/html", page);
+}
